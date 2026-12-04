@@ -20,6 +20,21 @@
 
 使用 Go 1.26.11 或兼容的新版本，依赖版本与校验值固定在 `go.mod`、`go.sum`。
 
+### GitHub 自动构建
+
+推送到 `main`、向 `main` 提交 Pull Request 或在 [Actions](https://github.com/christarcher/mqtt-tunnel/actions/workflows/build.yml) 中手动运行 `Build`，都会执行 `go vet`、race 测试并编译 Linux、Windows、macOS（`darwin`）的 amd64/arm64 二进制。Go 版本自动读取 `go.mod`。
+
+构建成功后，在对应 Actions 运行页面的 **Artifacts** 下载 `mqttproxy-<系统>-<架构>`，解压 Artifact 后再解压其中的 `.tar.gz` 或 `.zip`。压缩包包含可执行文件、README、第三方许可声明及源码链接，Artifacts 保留 30 天。
+
+推送 `v` 开头的版本标签（例如 `v2.0.0`）会执行相同检查和编译，并自动在 [Releases](https://github.com/christarcher/mqtt-tunnel/releases) 发布六个平台的压缩包及 `SHA256SUMS` 校验文件。创建和推送标签时，将下面的示例版本替换为实际版本：
+
+```sh
+git tag v2.0.0
+git push origin v2.0.0
+```
+
+### 本地构建
+
 ```sh
 go mod download
 go build -trimpath -o mqttproxy ./cmd/mqttproxy
