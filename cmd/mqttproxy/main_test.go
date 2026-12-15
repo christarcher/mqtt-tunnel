@@ -53,16 +53,15 @@ func TestInvalidArguments(t *testing.T) {
 	for _, args := range [][]string{
 		{"server", "--broker", "tcp://127.0.0.1:1883"},
 		{"server", "--password", "weak"},
-		{"client", "--password", password, "--broker", "tcp://127.0.0.1:1883", "--socks-listen", "0.0.0.0:1080"},
-		{"client", "--password", password, "--broker", "tcp://127.0.0.1:1883", "--http-listen=", "--socks-listen="},
-		{"server", "--password", password, "--broker", "tcp://127.0.0.1:1883", "--allowed-ports", "80,no"},
+		{"client", "--password", password, "--broker", "tcp://127.0.0.1:1883", "--socks-listen", "bad"},
+		{"client", "--password", password, "--broker", "tcp://127.0.0.1:1883", "--socks-listen="},
 		{"server", "--password", password, "--broker", "tcp://127.0.0.1:1883", "--mqtt-password", "unused"},
 		{"topic", "--password", password, "--password-env", "ALSO_SET"},
 		{"topic", "--password-env", "MQP_TEST_UNSET"},
 		{"topic", "extra"},
 		{"uuid", "--unknown"},
 		{"unknown"},
-		{"broker", "--listen", "0.0.0.0:1883"},
+		{"broker", "--listen", "bad"},
 		{"broker", "--mqtt-username", "user"},
 	} {
 		var out, errs bytes.Buffer

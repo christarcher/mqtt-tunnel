@@ -9,8 +9,6 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
-	"strconv"
-	"strings"
 	"syscall"
 
 	"example.com/mqttproxy/internal/proxy"
@@ -35,7 +33,7 @@ func main() {
 func usage(w io.Writer) {
 	fmt.Fprintln(w, "Usage: mqttproxy <client|server|uuid|topic|broker> [flags]")
 	fmt.Fprintln(w, "  client  --broker tcp://host:port --password UUIDv4 [--socks-listen 127.0.0.1:1080]")
-	fmt.Fprintln(w, "  server  --broker tcp://host:port --password UUIDv4 [--allowed-ports 80,443]")
+	fmt.Fprintln(w, "  server  --broker tcp://host:port --password UUIDv4")
 	fmt.Fprintln(w, "  uuid    Generate a cryptographically random UUIDv4")
 	fmt.Fprintln(w, "  topic   --password UUIDv4: print the derived MQTT topic prefix")
 	fmt.Fprintln(w, "  broker  --listen 127.0.0.1:18883: run a local development broker")
@@ -110,17 +108,14 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 		f.StringVar(&cfg.MQTTPassword, "mqtt-password", "", "independent MQTT broker password (not restricted to UUID)")
 		mqttEnv := f.String("mqtt-password-env", "", "read MQTT password from this environment variable instead")
 		f.BoolVar(&cfg.NoEncryption, "no-encryption", false, "DEBUG: expose payload as plaintext; keep UUID authentication and integrity; set on BOTH peers")
-		f.IntVar(&cfg.MaxStreams, "max-streams", cfg.MaxStreams, "maximum active proxy streams, 1..1024")
+		f.IntVar(&cfg.MaxStreams, "max-streams", cfg.MaxStreams, "maximum concurrent proxy streams, 1..1024")
 		f.IntVar(&cfg.StreamWindow, "stream-window", cfg.StreamWindow, "yamux receive window in bytes, 262144..16777216")
 		f.IntVar(&cfg.DialSeconds, "dial-timeout", cfg.DialSeconds, "handshake/target connect timeout in seconds, 1..300")
 		f.IntVar(&cfg.IdleSeconds, "idle-timeout", cfg.IdleSeconds, "business TCP idle timeout in seconds, 1..86400")
 		debug := f.Bool("debug", false, "enable debug logs (passwords are not logged)")
-		ports := "80,443"
 		if role == "edge" {
-			f.StringVar(&cfg.SOCKS, "socks-listen", cfg.SOCKS, "loopback SOCKS5 address:port; empty disables")
-			f.StringVar(&cfg.HTTP, "http-listen", cfg.HTTP, "loopback HTTP proxy address:port; empty disables")
+			f.StringVar(&cfg.SOCKS, "socks-listen", cfg.SOCKS, "mixed SOCKS5/HTTP proxy listen address:port, e.g. 127.0.0.1:1080 or 0.0.0.0:1080")
 		} else {
-			f.StringVar(&ports, "allowed-ports", ports, "comma-separated target TCP ports")
 			f.BoolVar(&cfg.AllowPrivate, "allow-private", false, "allow private/loopback targets; trusted networks or local tests only")
 			f.IntVar(&cfg.MaxTunnels, "max-tunnels", cfg.MaxTunnels, "maximum inbound tunnels on this MQTT client, 1..32; not a client pool")
 		}
@@ -136,14 +131,6 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 		if err != nil {
 			return err
 		}
-		cfg.AllowedPorts = nil
-		for _, part := range strings.Split(ports, ",") {
-			port, err := strconv.Atoi(strings.TrimSpace(part))
-			if err != nil || port < 1 || port > 65535 {
-				return errors.New("allowed-ports must be a comma-separated list of ports 1..65535")
-			}
-			cfg.AllowedPorts = append(cfg.AllowedPorts, port)
-		}
 		if *debug {
 			logLevel.Set(slog.LevelDebug)
 		}
@@ -153,7 +140,7 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 		}
 		return a.Run(ctx)
 	case "broker":
-		addr := f.String("listen", "127.0.0.1:18883", "loopback-only development broker")
+		addr := f.String("listen", "127.0.0.1:18883", "development broker listen address:port")
 		username := f.String("mqtt-username", "", "require this MQTT username")
 		password := f.String("mqtt-password", "", "require this MQTT password")
 		env := f.String("mqtt-password-env", "", "read MQTT password from this environment variable")
@@ -167,7 +154,7 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 		if (*username == "") != (value == "") {
 			return errors.New("local broker requires both username and password, or neither")
 		}
-		if err := proxy.Loopback(*addr); err != nil {
+		if err := proxy.ListenAddress(*addr); err != nil {
 			return err
 		}
 		server := mqtt.New(&mqtt.Options{Logger: slog.Default()})

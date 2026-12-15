@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"strconv"
@@ -14,39 +15,53 @@ import (
 	"time"
 )
 
-type boundedListener struct {
-	net.Listener
-	slots chan struct{}
-}
-
-func (l *boundedListener) Accept() (net.Conn, error) {
-	for {
-		c, err := l.Listener.Accept()
-		if err != nil {
-			return nil, err
-		}
-		select {
-		case l.slots <- struct{}{}:
-			return &countedConn{Conn: c, release: func() { <-l.slots }}, nil
-		default:
-			c.Close()
-		}
-	}
-}
-
-type countedConn struct {
+// inboundConn owns one accepted connection and its concurrency slot. It reads
+// through a bufio.Reader so protocol detection can peek the first byte and
+// hand the same buffered stream to either the SOCKS5 or HTTP handler.
+type inboundConn struct {
 	net.Conn
-	once    sync.Once
-	release func()
+	r     *bufio.Reader
+	slots chan struct{}
+	once  sync.Once
 }
 
-func (c *countedConn) Close() error {
-	c.once.Do(c.release)
+func (c *inboundConn) Read(p []byte) (int, error) { return c.r.Read(p) }
+func (c *inboundConn) Close() error {
+	c.once.Do(func() { <-c.slots })
 	return c.Conn.Close()
 }
-func (c *countedConn) CloseWrite() error {
-	return c.Conn.(*net.TCPConn).CloseWrite()
+func (c *inboundConn) CloseWrite() error {
+	if tcp, ok := c.Conn.(*net.TCPConn); ok {
+		return tcp.CloseWrite()
+	}
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return c.Conn.Close()
 }
+
+// channelListener adapts a channel of already-accepted connections to
+// http.Server, so SOCKS5 and HTTP can share a single TCP listener.
+type channelListener struct {
+	conns  chan net.Conn
+	addr   net.Addr
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (l *channelListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.conns:
+		return c, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+func (l *channelListener) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return nil
+}
+func (l *channelListener) Addr() net.Addr { return l.addr }
 
 type requestBody struct {
 	io.ReadCloser
@@ -59,11 +74,7 @@ func (b *requestBody) Read(p []byte) (int, error) {
 	return b.ReadCloser.Read(p)
 }
 
-func (a *Agent) serveListener(ctx context.Context, l net.Listener, kind string) {
-	if kind == "http" {
-		a.serveHTTP(ctx, l)
-		return
-	}
+func (a *Agent) serveListener(ctx context.Context, l net.Listener) {
 	for {
 		c, err := l.Accept()
 		if err != nil {
@@ -71,21 +82,44 @@ func (a *Agent) serveListener(ctx context.Context, l net.Listener, kind string) 
 		}
 		select {
 		case a.slots <- struct{}{}:
-			go func() {
-				defer func() { <-a.slots }()
-				defer c.Close()
-				stop := context.AfterFunc(ctx, func() { c.Close() })
-				defer stop()
-				a.socks(ctx, c)
-			}()
 		default:
 			c.Close()
+			continue
 		}
+		r := bufio.NewReader(c)
+		ic := &inboundConn{Conn: c, r: r, slots: a.slots}
+		go a.dispatch(ctx, ic)
 	}
 }
-func (a *Agent) socks(ctx context.Context, c net.Conn) {
+
+// dispatch peeks one byte to distinguish SOCKS5 (0x05) from HTTP proxy
+// traffic, matching xray-core's mixed inbound behavior.
+func (a *Agent) dispatch(ctx context.Context, c *inboundConn) {
+	c.SetReadDeadline(time.Now().Add(time.Duration(a.cfg.DialSeconds) * time.Second))
+	first, err := c.r.Peek(1)
+	if err != nil {
+		c.Close()
+		return
+	}
+	if first[0] == 5 {
+		stop := context.AfterFunc(ctx, func() { c.Close() })
+		defer stop()
+		defer c.Close()
+		a.socks(ctx, c, c.r)
+		return
+	}
+	c.SetReadDeadline(time.Time{})
+	select {
+	case a.httpConns <- c:
+	case <-a.httpListener.closed:
+		c.Close()
+	case <-ctx.Done():
+		c.Close()
+	}
+}
+
+func (a *Agent) socks(ctx context.Context, c net.Conn, r *bufio.Reader) {
 	c.SetDeadline(time.Now().Add(time.Duration(a.cfg.DialSeconds) * time.Second))
-	r := bufio.NewReader(c)
 	var greeting [2]byte
 	if _, err := io.ReadFull(r, greeting[:]); err != nil || greeting[0] != 5 || greeting[1] == 0 {
 		return
@@ -148,8 +182,10 @@ func (a *Agent) socks(ctx context.Context, c net.Conn) {
 	if _, err := io.ReadFull(r, p[:]); err != nil {
 		return
 	}
-	remote, err := a.Dial(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(int(binary.BigEndian.Uint16(p[:])))))
+	target := net.JoinHostPort(host, strconv.Itoa(int(binary.BigEndian.Uint16(p[:]))))
+	remote, err := a.Dial(ctx, "tcp", target)
 	if err != nil {
+		slog.Debug("socks dial failed", "target", target, "error", err)
 		reply(5)
 		return
 	}
@@ -158,6 +194,7 @@ func (a *Agent) socks(ctx context.Context, c net.Conn) {
 	c.SetDeadline(time.Time{})
 	relay(ctx, c, r, remote, time.Duration(a.cfg.IdleSeconds)*time.Second)
 }
+
 func stripHop(h http.Header) {
 	for _, v := range h.Values("Connection") {
 		for _, k := range strings.Split(v, ",") {
@@ -182,6 +219,7 @@ func (c *idleConn) Write(b []byte) (int, error) {
 	c.Conn.SetWriteDeadline(time.Now().Add(c.idle))
 	return c.Conn.Write(b)
 }
+
 func (a *Agent) serveHTTP(ctx context.Context, l net.Listener) {
 	transport := &http.Transport{DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 		c, err := a.Dial(ctx, network, addr)
@@ -195,13 +233,6 @@ func (a *Agent) serveHTTP(ctx context.Context, l net.Listener) {
 		control := http.NewResponseController(w)
 		idle := time.Duration(a.cfg.IdleSeconds) * time.Second
 		control.SetWriteDeadline(time.Now().Add(idle))
-		select {
-		case a.slots <- struct{}{}:
-			defer func() { <-a.slots }()
-		default:
-			http.Error(w, "proxy capacity reached", 503)
-			return
-		}
 		if r.Method == http.MethodConnect {
 			if _, _, err := net.SplitHostPort(r.Host); err != nil {
 				http.Error(w, "CONNECT requires host:port", 400)
@@ -281,5 +312,5 @@ func (a *Agent) serveHTTP(ctx context.Context, l net.Listener) {
 	server := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: time.Duration(a.cfg.IdleSeconds) * time.Second, MaxHeaderBytes: 32 * 1024, BaseContext: func(net.Listener) context.Context { return ctx }}
 	stop := context.AfterFunc(ctx, func() { server.Close() })
 	defer stop()
-	server.Serve(&boundedListener{Listener: l, slots: make(chan struct{}, a.cfg.MaxStreams)})
+	server.Serve(l)
 }

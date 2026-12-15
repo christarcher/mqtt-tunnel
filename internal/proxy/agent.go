@@ -21,12 +21,14 @@ import (
 )
 
 type Agent struct {
-	cfg      Config
-	identity secure.Identity
-	broker   tunnel.BrokerConfig
-	session  atomic.Pointer[yamux.Session]
-	slots    chan struct{}
-	opening  chan struct{}
+	cfg          Config
+	identity     secure.Identity
+	broker       tunnel.BrokerConfig
+	session      atomic.Pointer[yamux.Session]
+	slots        chan struct{}
+	opening      chan struct{}
+	httpConns    chan net.Conn
+	httpListener *channelListener
 }
 
 func New(cfg Config) (*Agent, error) {
@@ -45,7 +47,12 @@ func New(cfg Config) (*Agent, error) {
 		slog.Warn("plaintext tunnel: payload is visible; peer authentication and integrity remain enabled")
 	}
 	cfg.Password, cfg.MQTTPassword = "", ""
-	return &Agent{cfg: cfg, identity: identity, broker: b, slots: make(chan struct{}, cfg.MaxStreams), opening: make(chan struct{}, cfg.MaxStreams)}, nil
+	a := &Agent{cfg: cfg, identity: identity, broker: b, slots: make(chan struct{}, cfg.MaxStreams), opening: make(chan struct{}, cfg.MaxStreams)}
+	if cfg.Role == "edge" {
+		a.httpConns = make(chan net.Conn, cfg.MaxStreams)
+		a.httpListener = &channelListener{conns: a.httpConns, closed: make(chan struct{})}
+	}
+	return a, nil
 }
 func (a *Agent) muxConfig() *yamux.Config {
 	c := yamux.DefaultConfig()
@@ -66,18 +73,15 @@ func (a *Agent) Run(ctx context.Context) error {
 			l.Close()
 		}
 	}()
-	if a.cfg.Role == "edge" {
-		for _, v := range []struct{ addr, kind string }{{a.cfg.SOCKS, "socks"}, {a.cfg.HTTP, "http"}} {
-			if v.addr == "" {
-				continue
-			}
-			l, err := net.Listen("tcp", v.addr)
-			if err != nil {
-				return err
-			}
-			listeners = append(listeners, l)
-			go a.serveListener(ctx, l, v.kind)
+	if a.cfg.Role == "edge" && a.cfg.SOCKS != "" {
+		l, err := net.Listen("tcp", a.cfg.SOCKS)
+		if err != nil {
+			return err
 		}
+		listeners = append(listeners, l)
+		a.httpListener.addr = l.Addr()
+		go a.serveHTTP(ctx, a.httpListener)
+		go a.serveListener(ctx, l)
 	}
 	backoff := time.Second
 	for ctx.Err() == nil {
@@ -138,7 +142,7 @@ func (a *Agent) connected(ctx context.Context) error {
 	defer session.Close()
 	a.session.Store(session)
 	defer a.session.Store(nil)
-	slog.Info("ready", "role", "edge", "socks", a.cfg.SOCKS, "http", a.cfg.HTTP)
+	slog.Info("ready", "role", "edge", "socks", a.cfg.SOCKS)
 	// The exit must never create reverse streams in this protocol.
 	go func() {
 		if s, e := session.AcceptStream(); e == nil {
@@ -296,6 +300,7 @@ func (a *Agent) exitStream(ctx context.Context, s *yamux.Stream) {
 	remote, err := a.dialTarget(dctx, string(target))
 	cancel()
 	if err != nil {
+		slog.Debug("exit dial failed", "target", string(target), "error", err)
 		c.Write([]byte{1})
 		return
 	}
@@ -332,19 +337,8 @@ func (a *Agent) dialTarget(ctx context.Context, address string) (net.Conn, error
 	if err != nil || host == "" {
 		return nil, errors.New("invalid target")
 	}
-	port, err := strconv.Atoi(p)
-	if err != nil {
-		return nil, err
-	}
-	allowed := false
-	for _, v := range a.cfg.AllowedPorts {
-		if v == port {
-			allowed = true
-			break
-		}
-	}
-	if !allowed {
-		return nil, errors.New("port blocked")
+	if port, err := strconv.Atoi(p); err != nil || port < 1 || port > 65535 {
+		return nil, errors.New("invalid target port")
 	}
 	ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
 	if err != nil {

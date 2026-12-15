@@ -4,6 +4,7 @@ import (
 	"crypto/hkdf"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -43,5 +44,5 @@ func Derive(password string) (Identity, error) {
 	if err != nil {
 		return Identity{}, err
 	}
-	return Identity{PSK: [32]byte(psk), Prefix: "mqttproxy/v2/" + hex.EncodeToString(namespace)}, nil
+	return Identity{PSK: [32]byte(psk), Prefix: "mqttproxy/v2/" + base64.RawURLEncoding.EncodeToString(namespace)}, nil
 }

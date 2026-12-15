@@ -16,6 +16,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -126,7 +127,6 @@ func runIntegration(t *testing.T, plain bool) {
 	ec.Broker = "tcp://" + addr
 	xc.Broker = ec.Broker
 	ec.SOCKS = freeAddr(t)
-	ec.HTTP = freeAddr(t)
 	xc.AllowPrivate = true
 	echo, e := net.Listen("tcp", "127.0.0.1:0")
 	if e != nil {
@@ -187,11 +187,6 @@ func runIntegration(t *testing.T, plain bool) {
 	https := httptest.NewTLSServer(handler)
 	defer https.Close()
 	refused := freeAddr(t)
-	for _, a := range []string{echo.Addr().String(), hash.Addr().String(), stalled.Addr().String(), web.Listener.Addr().String(), https.Listener.Addr().String(), refused} {
-		_, p, _ := net.SplitHostPort(a)
-		port, _ := strconv.Atoi(p)
-		xc.AllowedPorts = append(xc.AllowedPorts, port)
-	}
 	edge, e := New(ec)
 	if e != nil {
 		t.Fatal(e)
@@ -276,8 +271,21 @@ func runIntegration(t *testing.T, plain bool) {
 		}
 		wg.Wait()
 	})
-	t.Run("HTTP_forward_and_HTTPS_CONNECT", func(t *testing.T) {
-		proxyURL, _ := url.Parse("http://" + ec.HTTP)
+	t.Run("80_concurrent_connections", func(t *testing.T) {
+		var wg sync.WaitGroup
+		for i := 0; i < 80; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if e := transfer(echo.Addr().String(), 16*1024, false); e != nil {
+					t.Error(e)
+				}
+			}()
+		}
+		wg.Wait()
+	})
+	t.Run("HTTP_forward_and_HTTPS_CONNECT_on_mixed_port", func(t *testing.T) {
+		proxyURL, _ := url.Parse("http://" + ec.SOCKS)
 		tr := &http.Transport{Proxy: http.ProxyURL(proxyURL), ProxyConnectHeader: http.Header{"Proxy-Authorization": {"Basic dGVzdDp0ZXN0"}}, TLSClientConfig: &tls.Config{RootCAs: https.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs}}
 		defer tr.CloseIdleConnections()
 		client := &http.Client{Transport: tr, Timeout: 10 * time.Second}
@@ -295,6 +303,51 @@ func runIntegration(t *testing.T, plain bool) {
 			if e != nil || string(body) != "verified web response" {
 				t.Fatalf("body=%q err=%v", body, e)
 			}
+		}
+	})
+	t.Run("HTTPS_via_SOCKS5", func(t *testing.T) {
+		raw, e := socksDial(ec.SOCKS, https.Listener.Addr().String())
+		if e != nil {
+			t.Fatal(e)
+		}
+		tlsConn := tls.Client(raw, &tls.Config{ServerName: "example.com", RootCAs: https.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs})
+		defer tlsConn.Close()
+		tlsConn.SetDeadline(time.Now().Add(10 * time.Second))
+		if e := tlsConn.Handshake(); e != nil {
+			t.Fatal(e)
+		}
+		if _, e := fmt.Fprintf(tlsConn, "GET / HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n"); e != nil {
+			t.Fatal(e)
+		}
+		body, e := io.ReadAll(tlsConn)
+		if e != nil || !strings.Contains(string(body), "verified web response") {
+			t.Fatalf("body=%q err=%v", body, e)
+		}
+	})
+	t.Run("CONNECT_preserves_prefetched_data_and_half_close", func(t *testing.T) {
+		raw, err := net.Dial("tcp", ec.SOCKS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer raw.Close()
+		raw.SetDeadline(time.Now().Add(5 * time.Second))
+		payload := "early application bytes"
+		fmt.Fprintf(raw, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n%s", echo.Addr(), echo.Addr(), payload)
+		r := bufio.NewReader(raw)
+		resp, err := http.ReadResponse(r, &http.Request{Method: http.MethodConnect})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode != 200 {
+			t.Fatal(resp.Status)
+		}
+		got := make([]byte, len(payload))
+		if _, err := io.ReadFull(r, got); err != nil || string(got) != payload {
+			t.Fatalf("%q %v", got, err)
+		}
+		raw.(*net.TCPConn).CloseWrite()
+		if b, err := io.ReadAll(r); err != nil || len(b) != 0 {
+			t.Fatalf("%q %v", b, err)
 		}
 	})
 	t.Run("stalled_stream_does_not_block_another", func(t *testing.T) {
@@ -319,32 +372,6 @@ func runIntegration(t *testing.T, plain bool) {
 		case <-writer:
 		case <-time.After(time.Second):
 			t.Fatal("blocked writer leaked")
-		}
-	})
-	t.Run("CONNECT_preserves_prefetched_data_and_half_close", func(t *testing.T) {
-		raw, err := net.Dial("tcp", ec.HTTP)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer raw.Close()
-		raw.SetDeadline(time.Now().Add(5 * time.Second))
-		payload := "early application bytes"
-		fmt.Fprintf(raw, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n%s", echo.Addr(), echo.Addr(), payload)
-		r := bufio.NewReader(raw)
-		resp, err := http.ReadResponse(r, &http.Request{Method: http.MethodConnect})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if resp.StatusCode != 200 {
-			t.Fatal(resp.Status)
-		}
-		got := make([]byte, len(payload))
-		if _, err := io.ReadFull(r, got); err != nil || string(got) != payload {
-			t.Fatalf("%q %v", got, err)
-		}
-		raw.(*net.TCPConn).CloseWrite()
-		if b, err := io.ReadAll(r); err != nil || len(b) != 0 {
-			t.Fatalf("%q %v", b, err)
 		}
 	})
 	t.Run("domain_target_resolved_at_exit", func(t *testing.T) {
@@ -455,11 +482,11 @@ func TestEgressPolicy(t *testing.T) {
 			t.Errorf("blocked %s", ip)
 		}
 	}
-	a := &Agent{cfg: Config{AllowedPorts: []int{443}}}
+	a := &Agent{cfg: Config{}}
 	if _, e := a.dialTarget(context.Background(), "127.0.0.1:443"); e == nil {
 		t.Fatal("loopback allowed")
 	}
-	if _, e := a.dialTarget(context.Background(), "1.1.1.1:22"); e == nil {
-		t.Fatal("port allowed")
+	if _, e := a.dialTarget(context.Background(), "1.1.1.1:0"); e == nil {
+		t.Fatal("invalid port allowed")
 	}
 }

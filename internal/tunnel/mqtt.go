@@ -124,7 +124,15 @@ func (b *Bus) newLocked(id string) *Conn {
 			return net.ErrClosed
 		default:
 		}
-		return await(context.Background(), b.client.Publish(b.cfg.Prefix+"/"+direction+"/"+id, 0, false, p))
+		token := b.client.Publish(b.cfg.Prefix+"/"+direction+"/"+id, 0, false, p)
+		// Do not wait for QoS 0 completion on the hot path: paho's outbound
+		// writer is already serialized and connection loss closes the bus.
+		select {
+		case <-token.Done():
+			return token.Error()
+		default:
+			return nil
+		}
 	}, func() { b.mu.Lock(); delete(b.conns, id); b.mu.Unlock() })
 	b.conns[id] = c
 	return c

@@ -24,6 +24,9 @@ func TestUUIDAndDerivation(t *testing.T) {
 		if seen[id.Prefix] || strings.Contains(id.Prefix, uuid) || strings.Contains(id.Prefix, hex.EncodeToString(id.PSK[:])) {
 			t.Fatal("duplicate prefix or secret used as public topic")
 		}
+		if strings.ContainsAny(id.Prefix[len("mqttproxy/v2/"):], "+/#=") {
+			t.Fatal("prefix contains MQTT topic metacharacters")
+		}
 		seen[id.Prefix] = true
 	}
 	for _, invalid := range []string{"", "password", "00000000-0000-0000-0000-000000000000", "550e8400-e29b-11d4-a716-446655440000",
@@ -40,7 +43,7 @@ func FuzzUUID(f *testing.F) {
 	f.Add("invalid")
 	f.Fuzz(func(t *testing.T, password string) {
 		id, err := Derive(password)
-		if err == nil && (len(password) != 36 || len(id.Prefix) != len("mqttproxy/v2/")+64) {
+		if err == nil && (len(password) != 36 || len(id.Prefix) != len("mqttproxy/v2/")+43) {
 			t.Fatal("invalid identity bounds")
 		}
 	})

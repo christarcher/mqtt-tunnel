@@ -107,7 +107,7 @@ func (c *Conn) receive(b []byte) {
 		if seq > c.txAck && seq <= c.txNext {
 			for n := c.txAck; n < seq; n++ {
 				if p := c.tx[n]; p != nil {
-					c.txBytes -= len(p.data)
+					c.txBytes -= len(p.data) - headerSize
 				}
 				delete(c.tx, n)
 			}
@@ -119,6 +119,7 @@ func (c *Conn) receive(b []byte) {
 		if seq < c.rxNext {
 			c.Stats.Duplicates.Add(1)
 			c.ackDirty = true
+			notify(c.sendWake)
 		} else if seq-c.rxNext < frameLimit {
 			if _, ok := c.rx[seq]; !ok {
 				if c.rxBytes+len(b)-headerSize <= window*chunkSize {
@@ -129,6 +130,7 @@ func (c *Conn) receive(b []byte) {
 			} else {
 				c.Stats.Duplicates.Add(1)
 				c.ackDirty = true
+				notify(c.sendWake)
 			}
 		}
 	}
@@ -174,17 +176,18 @@ func (c *Conn) run() {
 		packets := make([][]byte, 0, len(keys))
 		for _, n := range keys {
 			p := c.tx[n]
+			payload := len(p.data) - headerSize
 			if !p.sent.IsZero() {
 				c.Stats.Retransmits.Add(1)
 			} else {
 				c.Stats.DataFrames.Add(1)
-				if len(p.data) < 1024 {
+				if payload < 1024 {
 					c.Stats.SmallFrames.Add(1)
 				}
 			}
-			c.Stats.PublishedBytes.Add(uint64(len(p.data)))
+			c.Stats.PublishedBytes.Add(uint64(payload))
 			p.sent = time.Now()
-			packets = append(packets, frame(kindData, n, p.data))
+			packets = append(packets, p.data)
 		}
 		c.mu.Unlock()
 		if ack {
@@ -244,14 +247,19 @@ func (c *Conn) Read(p []byte) (int, error) {
 			n := copy(p, b[c.rxOffset:])
 			c.rxOffset += n
 			c.Stats.Received.Add(uint64(n))
+			ackNow := false
 			if c.rxOffset == len(b) {
 				c.rxBytes -= len(b)
 				delete(c.rx, c.rxNext)
 				c.rxNext++
 				c.rxOffset = 0
 				c.ackDirty = true
+				ackNow = true
 			}
 			c.mu.Unlock()
+			if ackNow {
+				notify(c.sendWake)
+			}
 			return n, nil
 		}
 		deadline := c.rd
@@ -281,12 +289,15 @@ func (c *Conn) Write(p []byte) (int, error) {
 			if len(c.tx) == 0 {
 				c.lastProgress = time.Now()
 			}
-			last := c.tx[c.txNext-1]
-			if last != nil && last.sent.IsZero() && len(last.data) < chunkSize {
-				k = min(k, chunkSize-len(last.data))
+			var last *packet
+			if c.txNext > 0 {
+				last = c.tx[c.txNext-1]
+			}
+			if last != nil && last.sent.IsZero() && len(last.data)-headerSize < chunkSize {
+				k = min(k, chunkSize-(len(last.data)-headerSize))
 				last.data = append(last.data, p[:k]...)
 			} else {
-				c.tx[c.txNext] = &packet{data: append([]byte(nil), p[:k]...)}
+				c.tx[c.txNext] = &packet{data: frame(kindData, c.txNext, p[:k])}
 				c.txNext++
 			}
 			c.txBytes += k

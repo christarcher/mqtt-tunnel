@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"strconv"
 	"testing"
 	"time"
 
@@ -29,7 +28,7 @@ func TestHTTPResponseBoundaries(t *testing.T) {
 	b := broker(t, addr)
 	defer b.Close()
 	ec.Broker, xc.Broker = "tcp://"+addr, "tcp://"+addr
-	ec.SOCKS, ec.HTTP = "", freeAddr(t)
+	ec.SOCKS = freeAddr(t)
 	xc.AllowPrivate = true
 	web := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/truncated" {
@@ -51,9 +50,6 @@ func TestHTTPResponseBoundaries(t *testing.T) {
 		}
 	}))
 	defer web.Close()
-	_, port, _ := net.SplitHostPort(web.Listener.Addr().String())
-	p, _ := strconv.Atoi(port)
-	xc.AllowedPorts = []int{p}
 	edge, err := New(ec)
 	if err != nil {
 		t.Fatal(err)
@@ -79,7 +75,7 @@ func TestHTTPResponseBoundaries(t *testing.T) {
 		}
 	}()
 	waitFor(t, func() bool { return edge.session.Load() != nil })
-	proxyURL, _ := url.Parse("http://" + ec.HTTP)
+	proxyURL, _ := url.Parse("http://" + ec.SOCKS)
 	tr := &http.Transport{Proxy: http.ProxyURL(proxyURL)}
 	defer tr.CloseIdleConnections()
 	client := &http.Client{Transport: tr, Timeout: time.Second}

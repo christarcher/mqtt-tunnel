@@ -3,18 +3,19 @@
 通过 MQTT 中继 TCP 的命令行代理。一个 Go 二进制同时提供客户端、出口端和本地开发 Broker；无需 JSON 配置或隧道证书。
 
 ```text
-应用 → SOCKS5 / HTTP CONNECT → client → MQTT Broker → server → 目标 TCP
-                                  └─ UUID 认证 + AES-GCM 隧道 ─┘
+应用 → SOCKS5 / HTTP（同一端口自动识别） → client → MQTT Broker → server → 目标 TCP
+                                        └─ UUID 认证 + AES-GCM 隧道 ─┘
 ```
 
-- 支持 SOCKS5 CONNECT、HTTP 正向代理、HTTPS CONNECT、IPv4/IPv6 目标和出口端域名解析。
+- 同一监听端口同时接受 SOCKS5 CONNECT 和 HTTP 代理（正向 HTTP、HTTPS CONNECT）；按首字节区分：`0x05` 走 SOCKS5，其余交给 HTTP 解析，与 xray-core 的 mixed 入口思路一致。
+- 支持 IPv4/IPv6 目标和出口端域名解析。
 - 默认采用 Noise PSK 握手与 AES-256-GCM；不再使用客户端与出口之间的 TLS/mTLS。
 - 双端必须提供同一个随机 UUIDv4；MQTT Broker 用户名、密码独立配置。
 - UUID 自动派生 Topic 前缀，避免与 Broker 上其他业务混用命名空间。
 - `--no-encryption` 显式关闭业务数据加密，仍保留 UUID 认证与 GMAC 完整性校验。
-- 保留 yamux，默认启用 MQTT 小帧合并与 2 MiB 在途字节窗口。
+- 保留 yamux，默认启用 MQTT 小帧合并、消费后立即回 ACK 与 2 MiB 在途字节窗口。
 
-这是 TCP 应用代理，不是 TUN/VPN；不支持 UDP、SOCKS BIND、QUIC/HTTP3。HTTP Upgrade 请走 SOCKS5 或 CONNECT。客户端本地入口不提供账号认证，因此强制只监听数字形式的 loopback IP。
+这是 TCP 应用代理，不是 TUN/VPN；不支持 UDP、SOCKS BIND、QUIC/HTTP3。客户端代理入口不提供账号认证，默认只监听 `127.0.0.1:1080`；可通过 `--socks-listen 0.0.0.0:1080`、`[::]:1080` 等开放到局域网，此时任何能访问该端口的设备都可以使用代理。
 
 ## 构建与检查
 
@@ -44,9 +45,9 @@ go vet ./...
 ./mqttproxy --help
 ```
 
-测试包含加密/明文两种模式、双向大数据、并发与背压、MQTT 密码认证、错误 UUID/模式拒绝、record 篡改/重放/截断、重密钥、Broker 重启重连、HTTP CONNECT/half-close、流式响应头及截断响应、建流取消。
+测试包含加密/明文两种模式、双向大数据、并发与背压、80 并发 SOCKS5 连接、MQTT 密码认证、错误 UUID/模式拒绝、record 篡改/重放/截断、重密钥、Broker 重启重连、同端口 SOCKS5/HTTP 混合入口、HTTP CONNECT/half-close、流式响应头及截断响应、建流取消。
 
-交付前已通过 race 测试、`go vet`，以及 UUID、record、MQTT frame 各 5 秒的有限 fuzz 检查。另用真实二进制启动认证 Broker、出口与客户端，在两种模式下分别完成 SOCKS5、HTTP、CONNECT 上传/下载和四并发校验，共 20 个每次 2 MiB 的请求；上传校验 SHA-256，下载逐字节比对，退出后确认测试进程与监听端口清理。这些是功能验证，不是新版吞吐基准或安全审计。
+交付前已通过 race 测试、`go vet`，以及 UUID、record、MQTT frame 各 5 秒的有限 fuzz 检查。另用真实二进制启动认证 Broker、出口与客户端，在两种模式下分别完成 SOCKS5 上传/下载和四并发校验；上传校验 SHA-256，下载逐字节比对，退出后确认测试进程与监听端口清理。这些是功能验证，不是新版吞吐基准或安全审计。
 
 ## 快速部署
 
@@ -69,8 +70,7 @@ go vet ./...
   --broker tcp://mqtt.example.com:1883 \
   --password '<同一个随机UUIDv4>' \
   --mqtt-username 'proxy-server' \
-  --mqtt-password '<Broker为出口账号分配的密码>' \
-  --allowed-ports 80,443
+  --mqtt-password '<Broker为出口账号分配的密码>'
 ```
 
 ### 3. 启动客户端
@@ -81,11 +81,10 @@ go vet ./...
   --password '<同一个随机UUIDv4>' \
   --mqtt-username 'proxy-client' \
   --mqtt-password '<Broker为客户端账号分配的密码>' \
-  --socks-listen 127.0.0.1:1080 \
-  --http-listen 127.0.0.1:8080
+  --socks-listen 127.0.0.1:1080
 ```
 
-应用选择 SOCKS5 `127.0.0.1:1080` 或 HTTP 代理 `127.0.0.1:8080`；需要出口解析域名时，开启应用的 SOCKS 远端 DNS 选项（例如 curl 的 `--socks5-hostname`）。只有应用发出域名而非本地解析后的 IP，才能把解析交给出口。
+应用可以选择 SOCKS5 代理 `127.0.0.1:1080`，也可以选择 HTTP 代理 `127.0.0.1:1080`（同一端口自动识别）；需要出口解析域名时，开启应用的 SOCKS 远端 DNS 选项（例如 curl 的 `--socks5-hostname`、浏览器的“使用 SOCKS v5 时代理 DNS”）。只有应用发出域名而非本地解析后的 IP，才能把解析交给出口。需要让局域网其他设备使用时，可将 `--socks-listen` 改为 `0.0.0.0:1080` 或 `[::]:1080`；该入口没有认证，请仅在受信任网络中使用。
 
 日志出现 `ready` / `edge` 表示客户端完成隧道握手。`ready` / `exit` 仅表示出口已连接 Broker 并等待客户端。使用 SIGINT/SIGTERM 停止程序。
 
@@ -115,7 +114,7 @@ go vet ./...
 
 ### 本地开发 Broker
 
-内置 Broker 仅用于开发，不能绑定公网地址：
+内置 Broker 仅用于开发，默认监听 `127.0.0.1:18883`；可显式改成 `0.0.0.0:18883` 等地址，但无认证时不要暴露到公网：
 
 ```sh
 ./mqttproxy broker --listen 127.0.0.1:18883 \
@@ -123,7 +122,7 @@ go vet ./...
   --mqtt-password-env BROKER_PASSWORD
 ```
 
-将两端 `--broker` 改成 `tcp://127.0.0.1:18883`，使用相应开发账号。完全省略认证参数可启动无认证的 loopback Broker；指定账号时必须同时提供非空密码。它不是生产 Broker 管理界面，不持久化账户、不替代生产 ACL。
+将两端 `--broker` 改成 `tcp://127.0.0.1:18883`，使用相应开发账号。完全省略认证参数可启动无认证 Broker；指定账号时必须同时提供非空密码。它不是生产 Broker 管理界面，不持久化账户、不替代生产 ACL。
 
 ## 参数速查
 
@@ -140,7 +139,7 @@ go vet ./...
 | `--mqtt-password` | Broker 密码，默认空；不限制为 UUID；提供密码时必须有用户名 |
 | `--mqtt-password-env` | 存放 Broker 密码的环境变量名 |
 | `--no-encryption` | 默认关闭此选项，即默认加密；两端必须一致 |
-| `--max-streams` | 64，范围 1–1024；客户端活动代理处理/建流限额，出口进程全局业务流限额 |
+| `--max-streams` | 256，范围 1–1024；客户端活动代理连接/建流限额，出口进程全局业务流限额 |
 | `--stream-window` | 1048576 字节，范围 262144–16777216；每条 yamux 流的接收窗口上限 |
 | `--dial-timeout` | 15 秒，范围 1–300；隧道握手/代理建流与目标拨号限时；MQTT 自身有独立限时 |
 | `--idle-timeout` | 300 秒，范围 1–86400；业务 TCP 空闲限时 |
@@ -150,20 +149,18 @@ go vet ./...
 
 | 参数 | 默认 / 含义 |
 | --- | --- |
-| `--socks-listen` | `127.0.0.1:1080`；`--socks-listen=''` 禁用 |
-| `--http-listen` | `127.0.0.1:8080`；`--http-listen=''` 禁用 |
+| `--socks-listen` | `127.0.0.1:1080`；SOCKS5/HTTP 混合入口；支持 `0.0.0.0:端口`、`[::]:端口`、`localhost:端口` 等；不能为空 |
 
-至少保留一种入口；支持 `[::1]:端口`，不接受 `localhost`、`0.0.0.0` 或公网绑定。其他本机用户也可能访问无认证的 loopback 入口。
+默认只监听本机回环地址；开放到其他地址时没有认证，任何可达客户端都可以通过该代理访问出口端允许的目标。
 
 ### server 专用
 
 | 参数 | 默认 / 含义 |
 | --- | --- |
-| `--allowed-ports` | `80,443`；逗号分隔的目标 TCP 端口，不是 Broker 端口 |
 | `--allow-private` | 默认 false；允许私网/loopback 等非公网目标，只用于明确授权的内网或本地测试 |
 | `--max-tunnels` | 4，范围 1–32；此出口 MQTT client 接受的隧道数，不是客户端连接池大小 |
 
-默认校验 DNS 返回的全部地址，再连接已批准的 IP，阻止私网目标和常见保留地址。容器网络、内网网站、本机测试服务需要显式允许私网并开放相应目标端口。不要为了排查普通连通性而随意打开私网访问。
+出口端默认允许访问任意端口的公网目标；DNS 返回的全部地址都会校验，私网目标和常见保留地址会被阻止。容器网络、内网网站、本机测试服务需要显式加上 `--allow-private`。
 
 ## UUID、加密与 Topic
 
@@ -185,7 +182,7 @@ UUID 是共享身份，而非每人一张证书。持有同一个 UUID 的任何
 ./mqttproxy topic --password-env PROXY_UUID
 ```
 
-输出格式为 `mqttproxy/v2/<64位十六进制命名空间>`。它不是秘密 PSK 的十六进制值，也不包含原始 UUID。设输出为 `PREFIX`：
+输出格式为 `mqttproxy/v2/<43位无填充 base64url 命名空间>`（使用 base64url 而非标准 base64，是因为标准 base64 的 `/` 会被 MQTT 当作 Topic 层级分隔符、`+` 会被当作通配符）。它不是秘密 PSK 的编码，也不包含原始 UUID。设输出为 `PREFIX`：
 
 | 身份 | 允许发布 | 允许订阅 |
 | --- | --- | --- |
@@ -203,11 +200,13 @@ Topic 派生主要用于命名隔离，不代替 Broker 认证与 ACL，也不�
 ## 运行边界与性能
 
 - 当前每个进程只有一个 MQTT client，客户端只有一个活动 yamux 隧道。多个业务流共享这条 MQTT TCP；多个 Topic 不能消除底层 TCP 队头阻塞。
-- `--max-streams` 与 `--max-tunnels` 是资源限额，不会自动扩容为多通道池。没有自动 BDP 窗口、动态 RTO、UDP 或透明代理。
-- 自定义 MQTT 字节流用累计 ACK、重传、顺序接收和背压保证正常链路中的可靠传输。默认最多 2 MiB 在途数据/接收缓冲及 8192 帧；只合并尚未发送的尾帧，合包等待约 200 微秒。调大 yamux 的 `--stream-window` 不会调大 MQTT 层窗口。
+- 同端口混合入口只是首字节分流：SOCKS5 首字节为 `0x05`，HTTP 请求由 `http.Server` 处理；两者共享同一 `--max-streams` 与连接槽位。
+- yamux 负责在单条 MQTT 隧道字节流上复用多条业务 TCP 并提供每流流控；去掉它就需要每条业务连接各自建立 MQTT 隧道、握手和重传状态，开销更大。yamux 不是主要吞吐瓶颈。
+- `--max-streams` 默认 256，足以覆盖日常 100+ 并发连接；每个活动连接在客户端和出口端各占用一个文件描述符，并发较高时请确认 `ulimit -n` / systemd `LimitNOFILE`（例如 4096）。`--max-streams` 与 `--max-tunnels` 是资源限额，不会自动扩容为多通道池。没有自动 BDP 窗口、动态 RTO、UDP 或透明代理。
+- 自定义 MQTT 字节流用累计 ACK、重传、顺序接收和背压保证正常链路中的可靠传输。默认最多 2 MiB 在途数据/接收缓冲及 8192 帧；只合并尚未发送的尾帧，合包等待约 200 微秒，接收端消费完帧后立即触发累计 ACK（同样经过约 200 微秒合并）而不再等待固定的 10ms 定时器。调大 yamux 的 `--stream-window` 不会调大 MQTT 层窗口。
 - Broker/隧道断线后自动退避重连，但已有业务 TCP 不会恢复；应用需重新连接。启动握手未完成时本地代理会返回连接失败，不会悄悄绕过代理直连。
 - 单核机器同时运行 Broker 与出口时，增加通道不增加 CPU 总预算。多人场景除了吞吐，还应观察短请求延迟、公平性、内存和 Broker 消息速率。
-- 此版协议为 v2，与旧证书 TLS/实验明文版不兼容；客户端和出口必须一起升级，旧 JSON/PKI 初始化命令不再使用。
+- 此版协议为 v2，与旧证书 TLS/实验明文版不兼容；Topic 命名空间改为 base64url 编码后，旧版十六进制 Topic 客户端/出口及按旧前缀配置的 Broker ACL 也需要同步更新，客户端和出口必须一起升级。
 
 ## 历史测速：直连与代理
 

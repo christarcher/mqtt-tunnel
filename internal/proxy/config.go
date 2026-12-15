@@ -13,20 +13,19 @@ import (
 type Config struct {
 	Role, Broker, Password   string
 	MQTTUser, MQTTPassword   string
-	SOCKS, HTTP              string
+	SOCKS                    string
 	NoEncryption             bool
 	AllowPrivate             bool
-	AllowedPorts             []int
 	MaxStreams, MaxTunnels   int
 	IdleSeconds, DialSeconds int
 	StreamWindow             int
 }
 
 func DefaultConfig(role string) Config {
-	c := Config{Role: role, MaxStreams: 64, MaxTunnels: 4, IdleSeconds: 300,
-		DialSeconds: 15, StreamWindow: 1024 * 1024, AllowedPorts: []int{80, 443}}
+	c := Config{Role: role, MaxStreams: 256, MaxTunnels: 4, IdleSeconds: 300,
+		DialSeconds: 15, StreamWindow: 1024 * 1024}
 	if role == "edge" {
-		c.SOCKS, c.HTTP = "127.0.0.1:1080", "127.0.0.1:8080"
+		c.SOCKS = "127.0.0.1:1080"
 	}
 	return c
 }
@@ -43,26 +42,16 @@ func (c Config) Validate() error {
 		c.StreamWindow < 256*1024 || c.StreamWindow > 16*1024*1024 {
 		return errors.New("invalid resource limits")
 	}
-	if len(c.AllowedPorts) == 0 {
-		return errors.New("allowed ports cannot be empty")
-	}
-	for _, port := range c.AllowedPorts {
-		if port < 1 || port > 65535 {
-			return errors.New("invalid allowed port")
+	if c.SOCKS != "" {
+		if err := ListenAddress(c.SOCKS); err != nil {
+			return err
 		}
 	}
-	for _, addr := range []string{c.SOCKS, c.HTTP} {
-		if addr != "" {
-			if err := Loopback(addr); err != nil {
-				return err
-			}
-		}
+	if c.Role == "edge" && c.SOCKS == "" {
+		return errors.New("client needs a SOCKS5/HTTP listener")
 	}
-	if c.Role == "edge" && c.SOCKS == "" && c.HTTP == "" {
-		return errors.New("client needs at least one listener")
-	}
-	if c.Role == "exit" && (c.SOCKS != "" || c.HTTP != "") {
-		return errors.New("server cannot have local proxy listeners")
+	if c.Role == "exit" && c.SOCKS != "" {
+		return errors.New("server cannot have a local proxy listener")
 	}
 	if c.MQTTPassword != "" && c.MQTTUser == "" {
 		return errors.New("MQTT password requires a username")
@@ -74,15 +63,21 @@ func (c Config) Validate() error {
 	return bc.Validate()
 }
 
-func Loopback(addr string) error {
+func ListenAddress(addr string) error {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
-		return errors.New("listener must be a numeric loopback address and port")
+		return errors.New("listener must be an address and port, e.g. 127.0.0.1:1080 or 0.0.0.0:1080")
 	}
-	ip := net.ParseIP(host)
 	p, err := strconv.Atoi(port)
-	if ip == nil || !ip.IsLoopback() || err != nil || p < 1 || p > 65535 {
-		return errors.New("unauthenticated local listeners require a loopback IP and port 1..65535")
+	if err != nil || p < 1 || p > 65535 {
+		return errors.New("listener port must be 1..65535")
+	}
+	if host != "" && net.ParseIP(host) == nil {
+		for _, r := range host {
+			if !(r == '-' || r == '.' || r == '_' || r >= '0' && r <= '9' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z') {
+				return errors.New("invalid listener host")
+			}
+		}
 	}
 	return nil
 }
