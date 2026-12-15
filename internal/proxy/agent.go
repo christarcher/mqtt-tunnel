@@ -46,6 +46,9 @@ func New(cfg Config) (*Agent, error) {
 	if cfg.NoEncryption {
 		slog.Warn("plaintext tunnel: payload is visible; peer authentication and integrity remain enabled")
 	}
+	if cfg.SkipVerify {
+		slog.Warn("MQTT TLS certificate verification disabled")
+	}
 	cfg.Password, cfg.MQTTPassword = "", ""
 	a := &Agent{cfg: cfg, identity: identity, broker: b, slots: make(chan struct{}, cfg.MaxStreams), opening: make(chan struct{}, cfg.MaxStreams)}
 	if cfg.Role == "edge" {

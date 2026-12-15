@@ -42,6 +42,17 @@ func TestConfig(t *testing.T) {
 	if err := exitSocks.Validate(); err == nil {
 		t.Fatal("server with SOCKS listener accepted")
 	}
+	tlsCfg := DefaultConfig("edge")
+	tlsCfg.Password, tlsCfg.Broker = password, "ssl://127.0.0.1:8883"
+	bc, err := tlsCfg.BrokerConfig()
+	if err != nil || bc.TLS.InsecureSkipVerify {
+		t.Fatalf("TLS verification should be enabled by default: %v", err)
+	}
+	tlsCfg.SkipVerify = true
+	bc, err = tlsCfg.BrokerConfig()
+	if err != nil || !bc.TLS.InsecureSkipVerify {
+		t.Fatalf("skip-verify not applied: %v", err)
+	}
 	for _, addr := range []string{" 127.0.0.1:1080", "127.0.0.1:0", "127.0.0.1:65536", "127.0.0.1", "bad:port"} {
 		if err := ListenAddress(addr); err == nil {
 			t.Fatal("invalid listener accepted", addr)

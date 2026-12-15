@@ -15,6 +15,7 @@ type Config struct {
 	MQTTUser, MQTTPassword   string
 	SOCKS                    string
 	NoEncryption             bool
+	SkipVerify               bool
 	AllowPrivate             bool
 	MaxStreams, MaxTunnels   int
 	IdleSeconds, DialSeconds int
@@ -89,6 +90,6 @@ func (c Config) BrokerConfig() (tunnel.BrokerConfig, error) {
 	}
 	return tunnel.BrokerConfig{URL: c.Broker, Prefix: identity.Prefix,
 		Username: c.MQTTUser, Password: c.MQTTPassword,
-		TLS:    &tls.Config{MinVersion: tls.VersionTLS12},
+		TLS:    &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: c.SkipVerify},
 		Server: c.Role == "exit", MaxTunnels: c.MaxTunnels}, nil
 }

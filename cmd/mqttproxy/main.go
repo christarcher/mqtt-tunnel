@@ -108,6 +108,7 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 		f.StringVar(&cfg.MQTTPassword, "mqtt-password", "", "independent MQTT broker password (not restricted to UUID)")
 		mqttEnv := f.String("mqtt-password-env", "", "read MQTT password from this environment variable instead")
 		f.BoolVar(&cfg.NoEncryption, "no-encryption", false, "DEBUG: expose payload as plaintext; keep UUID authentication and integrity; set on BOTH peers")
+		f.BoolVar(&cfg.SkipVerify, "skip-verify", false, "INSECURE: skip MQTT broker TLS certificate/hostname verification (ssl://)")
 		f.IntVar(&cfg.MaxStreams, "max-streams", cfg.MaxStreams, "maximum concurrent proxy streams, 1..1024")
 		f.IntVar(&cfg.StreamWindow, "stream-window", cfg.StreamWindow, "yamux receive window in bytes, 262144..16777216")
 		f.IntVar(&cfg.DialSeconds, "dial-timeout", cfg.DialSeconds, "handshake/target connect timeout in seconds, 1..300")
