@@ -16,6 +16,7 @@ import (
 const (
 	chunkSize       = 16 * 1024
 	window          = 128
+	ackThreshold    = 256 * 1024
 	frameLimit      = 8192
 	headerSize      = 10
 	kindData        = 1
@@ -48,6 +49,7 @@ type Conn struct {
 	rxOffset                      int
 	txBytes, rxBytes              int
 	ackDirty                      bool
+	ackBytes                      int
 	lastProgress                  time.Time
 	rd, wd                        time.Time
 	err                           error
@@ -123,7 +125,10 @@ func (c *Conn) receive(b []byte) {
 		} else if seq-c.rxNext < frameLimit {
 			if _, ok := c.rx[seq]; !ok {
 				if c.rxBytes+len(b)-headerSize <= window*chunkSize {
-					c.rx[seq] = append([]byte(nil), b[headerSize:]...)
+					// The MQTT payload slice is freshly allocated per message
+					// and never mutated after delivery, so retain it directly
+					// instead of copying every 16 KiB frame.
+					c.rx[seq] = b[headerSize:]
 					c.rxBytes += len(b) - headerSize
 					notify(c.readWake)
 				}
@@ -139,18 +144,25 @@ func (c *Conn) receive(b []byte) {
 func (c *Conn) run() {
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
+	coalesce := time.NewTimer(time.Hour)
+	defer coalesce.Stop()
 	defer func() { _ = c.send(frame(kindClose, 0, nil)) }()
 	for {
 		select {
 		case <-c.done:
 			return
 		case <-c.sendWake:
-			timer := time.NewTimer(200 * time.Microsecond)
+			if !coalesce.Stop() {
+				select {
+				case <-coalesce.C:
+				default:
+				}
+			}
+			coalesce.Reset(200 * time.Microsecond)
 			select {
 			case <-c.done:
-				timer.Stop()
 				return
-			case <-timer.C:
+			case <-coalesce.C:
 			}
 		case <-ticker.C:
 		}
@@ -166,6 +178,7 @@ func (c *Conn) run() {
 		}
 		ack, seq := c.ackDirty, c.rxNext
 		c.ackDirty = false
+		c.ackBytes = 0
 		keys := make([]uint64, 0, len(c.tx))
 		for n, p := range c.tx {
 			if p.sent.IsZero() || time.Since(p.sent) >= retryAfter {
@@ -254,7 +267,10 @@ func (c *Conn) Read(p []byte) (int, error) {
 				c.rxNext++
 				c.rxOffset = 0
 				c.ackDirty = true
-				ackNow = true
+				c.ackBytes += len(b)
+				if c.ackBytes >= ackThreshold {
+					ackNow = true
+				}
 			}
 			c.mu.Unlock()
 			if ackNow {

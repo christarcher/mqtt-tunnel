@@ -118,13 +118,14 @@ func (b *Bus) newLocked(id string) *Conn {
 	if b.cfg.Server {
 		direction = "down"
 	}
+	topic := b.cfg.Prefix + "/" + direction + "/" + id
 	c := newConn(id, func(p []byte) error {
 		select {
 		case <-b.done:
 			return net.ErrClosed
 		default:
 		}
-		token := b.client.Publish(b.cfg.Prefix+"/"+direction+"/"+id, 0, false, p)
+		token := b.client.Publish(topic, 0, false, p)
 		// Do not wait for QoS 0 completion on the hot path: paho's outbound
 		// writer is already serialized and connection loss closes the bus.
 		select {
@@ -154,6 +155,18 @@ func (b *Bus) Dial() (*Conn, error) {
 	}
 	return b.newLocked(id), nil
 }
+func validID(id string) bool {
+	if len(id) != 32 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+			return false
+		}
+	}
+	return true
+}
 func (b *Bus) receive(m mqtt.Message) {
 	if m.Retained() || !validFrame(m.Payload()) {
 		return
@@ -163,10 +176,7 @@ func (b *Bus) receive(m mqtt.Message) {
 		direction = "up"
 	}
 	id, ok := strings.CutPrefix(m.Topic(), b.cfg.Prefix+"/"+direction+"/")
-	if !ok || len(id) != 32 {
-		return
-	}
-	if _, err := hex.DecodeString(id); err != nil {
+	if !ok || !validID(id) {
 		return
 	}
 	b.mu.Lock()
